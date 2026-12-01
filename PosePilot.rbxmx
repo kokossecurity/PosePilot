@@ -318,6 +318,7 @@ local function localFrames(description, rigType)
     return frames
 end
 
+local refresh
 generate.Activated:Connect(function()
     if busy or not activeRig or not prompt.Text:find("%S") then return end
     local url = endpoint.Text:match("^%s*(https://[%w%.%-]+)/*%s*$")
@@ -325,7 +326,13 @@ generate.Activated:Connect(function()
     local description = prompt.Text:match("^%s*(.-)%s*$")
     if #description &gt; 800 then feedback.Text = "Shorten the prompt to 800 bytes." return end
     local rig, originalRevision = activeRig, revision
-    local rigType = rig:FindFirstChildOfClass("Humanoid").RigType.Name
+    local items = Selection:Get()
+    local human = rig:FindFirstChildOfClass("Humanoid")
+    if not widget.Enabled or #items ~= 1 or items[1] ~= rig or not human or not rig.Parent then
+        refresh()
+        return
+    end
+    local rigType = human.RigType.Name
     busy = true
     updateButton()
     feedback.Text = "Building keyframes..."
@@ -399,18 +406,28 @@ local function study()
     end
 end
 local rigTypeConnection
+local childAddedConnection, childRemovedConnection
 local function stopWatchingRig()
+    if childAddedConnection then childAddedConnection:Disconnect() childAddedConnection = nil end
+    if childRemovedConnection then childRemovedConnection:Disconnect() childRemovedConnection = nil end
     if rigTypeConnection then
         rigTypeConnection:Disconnect()
         rigTypeConnection = nil
     end
 end
 
-local function refresh()
+refresh = function()
     stopWatchingRig()
     local items = Selection:Get()
     local rig = #items == 1 and items[1]
-    local human = rig and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
+    if rig and rig.Parent and rig:IsA("Model") then
+        local function humanoidChanged(child)
+            if child:IsA("Humanoid") then refresh() end
+        end
+        childAddedConnection = rig.ChildAdded:Connect(humanoidChanged)
+        childRemovedConnection = rig.ChildRemoved:Connect(humanoidChanged)
+    end
+    local human = rig and rig.Parent and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
     revision = revision + 1
     stopPlayback()
     proxies = {}
