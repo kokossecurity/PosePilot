@@ -90,7 +90,7 @@ local prompt = make("TextBox", field, {Name = "Prompt", Position = at(12, 10), S
     BackgroundTransparency = 1, Text = "", PlaceholderText = "Try: slowly wave your left arm twice",
     PlaceholderColor3 = muted, TextColor3 = ink, Font = plain, TextSize = 14, TextWrapped = true,
     TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-    MultiLine = true, ClearTextOnFocus = false})
+    MultiLine = true, TextEditable = true, ClearTextOnFocus = false})
 prompt.Focused:Connect(function() animate(fieldBorder, 0.18, {Color = accent}) end)
 prompt.FocusLost:Connect(function() animate(fieldBorder, 0.18, {Color = line}) end)
 local http = game:GetService("HttpService")
@@ -330,6 +330,20 @@ local function localFrames(description, rigType)
     return frames
 end
 
+local function selectedRig(items)
+    if #items ~= 1 then return nil end
+    local item = items[1]
+    local firstModel
+    while item and item ~= workspace and item ~= game do
+        if item:IsA("Model") then
+            firstModel = firstModel or item
+            if item:FindFirstChildOfClass("Humanoid") then return item end
+        end
+        item = item.Parent
+    end
+    return firstModel
+end
+
 local refresh
 generate.Activated:Connect(function()
     if busy or not activeRig or not prompt.Text:find("%S") then return end
@@ -340,7 +354,7 @@ generate.Activated:Connect(function()
     local rig, originalRevision = activeRig, revision
     local items = Selection:Get()
     local human = rig:FindFirstChildOfClass("Humanoid")
-    if not widget.Enabled or #items ~= 1 or items[1] ~= rig or not human or not rig.Parent then
+    if not widget.Enabled or selectedRig(items) ~= rig or not human or not rig.Parent then
         refresh()
         return
     end
@@ -427,82 +441,90 @@ local function isAppearance(item)
 end
 
 local function buildAvatar(rig)
-    local avatar = Instance.new("Model")
-    avatar.Name = rig.Name
-    local origin = rig:GetPivot()
-    local copies = {[rig] = avatar}
-    local links = {}
-    local function copyChildren(source, parent)
-        for _, item in ipairs(source:GetChildren()) do
-            local copy
-            if item:IsA("JointInstance") or item:IsA("WeldConstraint") or item:IsA("AnimationConstraint")
-                or item:IsA("RigidConstraint") then
-                table.insert(links, item)
-            elseif item:IsA("Humanoid") then
-                copy = Instance.fromExisting(item)
-                copy.RequiresNeck = false
-                copy.EvaluateStateMachine = false
-                copy.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
-            elseif item:IsA("Model") or (item:IsA("Folder") and item.Name ~= "AnimSaves") then
-                copy = Instance.new(item.ClassName)
-                copy.Name = item.Name
-            elseif isAppearance(item) or (source:IsA("Humanoid") and item:IsA("NumberValue")) then
-                copy = Instance.fromExisting(item)
+    -- Clone the assembled character in one operation so Studio remaps internal
+    -- references, including skinned meshes, wrap cages and accessory welds.
+    local archivable = rig.Archivable
+    if not archivable then rig.Archivable = true end
+    local ok, avatar = pcall(function() return rig:Clone() end)
+    if not archivable then rig.Archivable = false end
+    assert(ok and avatar, "Could not copy the selected character.")
+
+    local bodyByCopy, neighbors = {}, {}
+    local okBuild, reason = pcall(function()
+        for _, item in ipairs(avatar:GetDescendants()) do
+            if item:IsA("LuaSourceContainer") or item:IsA("Tool") or item.Name == "AnimSaves" then
+                item:Destroy()
+            elseif item:IsA("BasePart") then
+                item.Anchored = true
+                item.CanCollide = false
+                item.LocalTransparencyModifier = 0
             end
-            if copy then
-                copies[item] = copy
-                if copy:IsA("BasePart") then
-                    copy.Anchored = true
-                    copy.CanCollide = false
-                    copy.CFrame = origin:ToObjectSpace(item.CFrame)
-                    if source == rig then proxies[item] = copy end
+        end
+        local hum = avatar:FindFirstChildOfClass("Humanoid")
+        if hum then hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None end
+        for _, part in ipairs(avatar:GetChildren()) do
+            if part:IsA("BasePart") then
+                local source = rig:FindFirstChild(part.Name)
+                if source and source:IsA("BasePart") then
+                    proxies[source] = part
+                    bodyByCopy[part] = source
                 end
-                copyChildren(item, copy)
-                copy.Parent = parent
             end
         end
-    end
-    copyChildren(rig, avatar)
-    local neighbors = {}
-    for _, link in ipairs(links) do
-        local attachments = link:IsA("AnimationConstraint") or link:IsA("RigidConstraint")
-        local a, b
-        if attachments then
-            a, b = link.Attachment0, link.Attachment1
-        else
-            a, b = link.Part0, link.Part1
-        end
-        if copies[a] and copies[b] then
-            local clone = Instance.fromExisting(link)
-            if attachments then
-                clone.Attachment0, clone.Attachment1 = copies[a], copies[b]
-                a, b = a.Parent, b.Parent
-            else
-                clone.Part0, clone.Part1 = copies[a], copies[b]
+        assert(next(bodyByCopy), "Preview copy contains no body parts.")
+        for _, link in ipairs(avatar:GetDescendants()) do
+            local a, b
+            if link:IsA("JointInstance") or link:IsA("WeldConstraint") then
+                a, b = link.Part0, link.Part1
+            elseif link:IsA("Constraint") then
+                local first, second = link.Attachment0, link.Attachment1
+                a, b = first and first.Parent, second and second.Parent
             end
-            clone.Parent = copies[link.Parent]
-            if a:IsA("BasePart") and b:IsA("BasePart") then
+            if (a and not a:IsDescendantOf(avatar)) or (b and not b:IsDescendantOf(avatar)) then
+                link:Destroy()
+            elseif a and b and a:IsA("BasePart") and b:IsA("BasePart") then
                 neighbors[a] = neighbors[a] or {}
                 neighbors[b] = neighbors[b] or {}
                 table.insert(neighbors[a], b)
                 table.insert(neighbors[b], a)
             end
         end
-    end
-    -- Anchored accessory parts follow their owning limb even during manual scrubbing.
-    local visited = {}
-    local function bind(owner, part)
-        for _, other in ipairs(neighbors[part] or {}) do
-            if not visited[other] and not proxies[other] then
-                visited[other] = true
-                table.insert(followers, {owner = owner, part = copies[other],
-                    offset = owner.CFrame:ToObjectSpace(other.CFrame)})
-                bind(owner, other)
+        local visited = {}
+        local function bind(owner, part)
+            for _, other in ipairs(neighbors[part] or {}) do
+                if not visited[other] and not bodyByCopy[other] then
+                    visited[other] = true
+                    table.insert(followers, {owner = bodyByCopy[owner], part = other,
+                        offset = owner.CFrame:ToObjectSpace(other.CFrame)})
+                    bind(owner, other)
+                end
             end
         end
+        for part in pairs(bodyByCopy) do bind(part, part) end
+        -- Use exactly the coordinate system used by playClip, even when the
+        -- character has a custom pivot or Studio has placed it far from origin.
+        avatar:PivotTo(rig:GetPivot():Inverse() * avatar:GetPivot())
+        avatar.Parent = model
+    end)
+    if not okBuild then avatar:Destroy() error(reason, 0) end
+end
+
+local simplifiedNotice = "Showing a simplified preview. See Output for details."
+local function drawRig(rig)
+    local ok, reason = pcall(buildAvatar, rig)
+    if ok then
+        if feedback.Text == simplifiedNotice then feedback.Text = "" end
+        return
     end
-    for part in pairs(proxies) do bind(part, part) end
-    avatar.Parent = model
+    warn("PosePilot detailed preview: " .. tostring(reason))
+    proxies, followers = {}, {}
+    local origin = rig:GetPivot()
+    for _, part in ipairs(rig:GetChildren()) do
+        if part:IsA("BasePart") and part.Transparency < 1 and part.Name ~= "HumanoidRootPart" then
+            proxies[part] = block(part.Size, origin:ToObjectSpace(part.CFrame), part.Color)
+        end
+    end
+    feedback.Text = simplifiedNotice
 end
 
 local rigTypeConnection
@@ -524,7 +546,7 @@ end
 refresh = function()
     stopWatchingRig()
     local items = Selection:Get()
-    local rig = #items == 1 and items[1]
+    local rig = selectedRig(items)
     if rig and rig.Parent and rig:IsA("Model") then
         local function humanoidChanged(child)
             if child:IsA("Humanoid") then refresh() end
@@ -538,9 +560,24 @@ refresh = function()
     proxies, followers = {}, {}
     activeRig = human and rig or nil
     updateButton()
+    rigName.Text = human and rig.Name or "Pose study"
+    if human then
+        local function showType()
+            revision = revision + 1
+            local rigType = human.RigType.Name
+            badge.Text = rigType
+            status.Text = "Detected " .. rigType .. " rig"
+        end
+        showType()
+        rigTypeConnection = human:GetPropertyChangedSignal("RigType"):Connect(showType)
+    else
+        badge.Text = "STUDY"
+        status.Text = #items > 1 and "Select a single rig to animate" or "Select an R6 or R15 rig to animate"
+    end
+    animate(lamp, 0.2, {BackgroundColor3 = human and aqua or muted})
     model:ClearAllChildren()
     if human then
-        buildAvatar(rig)
+        drawRig(rig)
         local version = appearanceVersion
         local scheduled = false
         local function queueAppearance()
@@ -573,23 +610,6 @@ refresh = function()
     local bounds, size = model:GetBoundingBox()
     focus, radius = bounds.Position, math.max(0.5, size.Magnitude * 0.51)
     aim()
-    rigName.Text = human and rig.Name or "Pose study"
-    if human then
-        local function showType()
-            revision = revision + 1
-            local rigType = human.RigType.Name
-            badge.Text = rigType
-            status.Text = "Detected " .. rigType .. " rig"
-        end
-        showType()
-        rigTypeConnection = human:GetPropertyChangedSignal("RigType"):Connect(showType)
-    else
-        badge.Text = "STUDY"
-        status.Text = #items > 1 and "Select a single rig to animate" or "Select an R6 or R15 rig to animate"
-    end
-    animate(lamp, 0.2, {BackgroundColor3 = human and aqua or muted})
-    prompt.TextEditable = human ~= nil and human ~= false
-    if not human then prompt:ReleaseFocus() end
     viewport.ImageTransparency = 0.65
     animate(viewport, 0.35, {ImageTransparency = 0})
 end
