@@ -106,14 +106,19 @@ round(generate, 8)
 local feedback = label(sheet, "Feedback", "", at(17, 548), wide(34, 40), plain, 12, muted)
 feedback.TextWrapped = true
 feedback.TextTruncate = Enum.TextTruncate.None
-label(sheet, "EndpointLabel", "AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
+local releaseOrigin = "" -- Set by package_plugin.py for distribution.
+local endpointLabel = label(sheet, "EndpointLabel", "AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
 local endpoint = make("TextBox", sheet, {Position = at(16, 626), Size = wide(32, 33),
     BackgroundColor3 = panel, BorderSizePixel = 0, TextColor3 = ink, Font = mono, TextSize = 12,
-    Text = plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "https://your-worker.workers.dev",
+    Text = releaseOrigin ~= "" and releaseOrigin or plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "https://your-worker.workers.dev",
     ClearTextOnFocus = false})
 round(endpoint, 6)
-scroll.CanvasSize = at(0, 675)
-sheet.Size = wide(0, 675)
+local selfHosted = releaseOrigin == ""
+endpoint.Visible = selfHosted
+endpointLabel.Visible = selfHosted
+local contentHeight = selfHosted and 675 or 598
+scroll.CanvasSize = at(0, contentHeight)
+sheet.Size = wide(0, contentHeight)
 local function updateButton()
     local ready = activeRig and prompt.Text:find("%S") and endpoint.Text:find("%S") and not busy
     generate.Active = ready and true or false

@@ -21,3 +21,7 @@ One Worker serves all plugin installations that use its URL. Only the motion pro
 ## Check the Worker
 
 With Node.js 24 or later, run `node --test worker/index.test.mjs` from the repository root. Tests use mock inference, including quota exhaustion. To check a deployment, POST JSON to `/generate` with `rig` set to `R6` or `R15` and a nonempty `prompt`; a successful response contains timed pose frames.
+
+## Package for users
+
+After deploying the shared Worker, run `python3 package_plugin.py https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev` with its real origin. Distribute the resulting `PosePilot.rbxmx` as the local plugin (or publish the plugin through Studio). The release embeds only the public origin and hides the URL setting. Users install, select their rig, enter a prompt, and allow the network request if Studio asks. Provider secrets stay on the Worker.
