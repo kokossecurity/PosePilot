@@ -131,7 +131,16 @@ local function study()
         block(v(0.61, 1.67, 0.7), p(sign * 0.38, -0.65, sign * 0.14) * CFrame.Angles(sign * 0.15, 0, 0), aqua)
     end
 end
+local rigTypeConnection
+local function stopWatchingRig()
+    if rigTypeConnection then
+        rigTypeConnection:Disconnect()
+        rigTypeConnection = nil
+    end
+end
+
 local function refresh()
+    stopWatchingRig()
     local items = Selection:Get()
     local rig = #items == 1 and items[1]
     local human = rig and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
@@ -148,9 +157,19 @@ local function refresh()
     local bounds, size = model:GetBoundingBox()
     focus, radius = bounds.Position, math.max(0.5, size.Magnitude * 0.51)
     aim()
-    badge.Text = human and human.RigType.Name or "STUDY"
     rigName.Text = human and rig.Name or "Pose study"
-    status.Text = human and "Rig selected" or (#items > 1 and "Select a single rig to animate" or "Select an R6 or R15 rig to animate")
+    if human then
+        local function showType()
+            local rigType = human.RigType.Name
+            badge.Text = rigType
+            status.Text = "Detected " .. rigType .. " rig"
+        end
+        showType()
+        rigTypeConnection = human:GetPropertyChangedSignal("RigType"):Connect(showType)
+    else
+        badge.Text = "STUDY"
+        status.Text = #items > 1 and "Select a single rig to animate" or "Select an R6 or R15 rig to animate"
+    end
     animate(lamp, 0.2, {BackgroundColor3 = human and aqua or muted})
     prompt.TextEditable = human ~= nil and human ~= false
     if not human then prompt:ReleaseFocus() end
@@ -163,9 +182,12 @@ local selectionConnection = Selection.SelectionChanged:Connect(function()
 end)
 local function sync()
     toggle:SetActive(widget.Enabled)
-    if widget.Enabled then refresh() end
+    if widget.Enabled then refresh() else stopWatchingRig() end
 end
 toggle.Click:Connect(function() widget.Enabled = not widget.Enabled end)
 widget:GetPropertyChangedSignal("Enabled"):Connect(sync)
-plugin.Unloading:Connect(function() selectionConnection:Disconnect() end)
+plugin.Unloading:Connect(function()
+    selectionConnection:Disconnect()
+    stopWatchingRig()
+end)
 sync()
