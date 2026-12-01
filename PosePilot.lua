@@ -61,12 +61,13 @@ local stage = frame(sheet, "PreviewCard", at(16, 76), wide(32, 235), panel)
 round(stage, 12)
 border(stage, line)
 make("UIGradient", stage, {Color = ColorSequence.new(color("514361"), color("252934")), Rotation = 32})
-local viewport = make("ViewportFrame", stage, {Name = "RigSilhouette", BackgroundTransparency = 1,
-    Position = at(0, 31), Size = wide(0, 166), Ambient = color("B9ACC9"), LightColor = color("FFF6FF"),
-    LightDirection = Vector3.new(-1, -1, -0.5)})
+local viewport = make("ViewportFrame", stage, {Name = "RigViewport", BackgroundTransparency = 1,
+    Position = at(0, 31), Size = wide(0, 166), Ambient = color("CCCCCC"), LightColor = color("FFFFFF"),
+    LightDirection = Vector3.new(-1, -1, 0.5)})
 local camera = make("Camera", viewport, {FieldOfView = 32})
 viewport.CurrentCamera = camera
-local model = make("Model", viewport, {Name = "Silhouette"})
+local worldModel = make("WorldModel", viewport, {Name = "PreviewWorld"})
+local model = make("Model", worldModel, {Name = "PreviewScene"})
 label(stage, "PreviewLabel", "RIG PREVIEW", at(14, 9), wide(96, 17), mono, 12, ink)
 local badge = label(stage, "RigType", "STUDY", UDim2.new(1, -76, 0, 9), at(61, 17), mono, 12, accent)
 badge.TextXAlignment = Enum.TextXAlignment.Right
@@ -96,7 +97,7 @@ local http = game:GetService("HttpService")
 local history = game:GetService("ChangeHistoryService")
 local runService = game:GetService("RunService")
 local busy, activeRig, revision = false, nil, 0
-local proxies = {}
+local proxies, followers = {}, {}
 local playback
 
 local generate = make("TextButton", sheet, {Name = "Generate", Position = at(16, 505), Size = wide(32, 39),
@@ -225,6 +226,10 @@ local function playClip(rig, root, joints, frames)
             local second = b.pose[part.Name] or CFrame.identity
             world[part] = world[joint.Part0] * joint.C0 * first:Lerp(second, alpha) * joint.C1:Inverse()
             if proxies[part] then proxies[part].CFrame = world[part] end
+        end
+        for _, follower in ipairs(followers) do
+            local ownerPose = world[follower.owner]
+            if ownerPose then follower.part.CFrame = ownerPose * follower.offset end
         end
         if t >= frames[#frames].t then stopPlayback() end
     end)
@@ -397,7 +402,7 @@ orbit.Activated:Connect(function()
     animate(angle, 0.38, {Value = targetAngle})
 end)
 
--- Geometry-only proxies keep the preview independent of scripts and live characters.
+-- The sample is only displayed when the selection has no character.
 local function block(size, pose, tint)
     local part = make("Part", model, {Size = size, CFrame = pose, Color = tint, Anchored = true,
         Material = Enum.Material.SmoothPlastic, CanCollide = false, CastShadow = false})
@@ -412,9 +417,102 @@ local function study()
         block(v(0.61, 1.67, 0.7), p(sign * 0.38, -0.65, sign * 0.14) * CFrame.Angles(sign * 0.15, 0, 0), aqua)
     end
 end
+-- Build the display character offscreen. Copy visual instances individually so scripts,
+-- saved animation data and references into Workspace never become preview joints.
+local function isAppearance(item)
+    return item:IsA("BasePart") or item:IsA("DataModelMesh") or item:IsA("Decal")
+        or item:IsA("SurfaceAppearance") or item:IsA("Clothing") or item:IsA("ShirtGraphic")
+        or item:IsA("BodyColors") or item:IsA("CharacterMesh") or item:IsA("Accoutrement")
+        or item:IsA("Attachment") or item:IsA("BaseWrap") or item:IsA("FaceControls")
+end
+
+local function buildAvatar(rig)
+    local avatar = Instance.new("Model")
+    avatar.Name = rig.Name
+    local origin = rig:GetPivot()
+    local copies = {[rig] = avatar}
+    local links = {}
+    local function copyChildren(source, parent)
+        for _, item in ipairs(source:GetChildren()) do
+            local copy
+            if item:IsA("JointInstance") or item:IsA("WeldConstraint") or item:IsA("AnimationConstraint")
+                or item:IsA("RigidConstraint") then
+                table.insert(links, item)
+            elseif item:IsA("Humanoid") then
+                copy = Instance.fromExisting(item)
+                copy.RequiresNeck = false
+                copy.EvaluateStateMachine = false
+                copy.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+            elseif item:IsA("Model") or (item:IsA("Folder") and item.Name ~= "AnimSaves") then
+                copy = Instance.new(item.ClassName)
+                copy.Name = item.Name
+            elseif isAppearance(item) or (source:IsA("Humanoid") and item:IsA("NumberValue")) then
+                copy = Instance.fromExisting(item)
+            end
+            if copy then
+                copies[item] = copy
+                if copy:IsA("BasePart") then
+                    copy.Anchored = true
+                    copy.CanCollide = false
+                    copy.CFrame = origin:ToObjectSpace(item.CFrame)
+                    if source == rig then proxies[item] = copy end
+                end
+                copyChildren(item, copy)
+                copy.Parent = parent
+            end
+        end
+    end
+    copyChildren(rig, avatar)
+    local neighbors = {}
+    for _, link in ipairs(links) do
+        local attachments = link:IsA("AnimationConstraint") or link:IsA("RigidConstraint")
+        local a, b
+        if attachments then
+            a, b = link.Attachment0, link.Attachment1
+        else
+            a, b = link.Part0, link.Part1
+        end
+        if copies[a] and copies[b] then
+            local clone = Instance.fromExisting(link)
+            if attachments then
+                clone.Attachment0, clone.Attachment1 = copies[a], copies[b]
+                a, b = a.Parent, b.Parent
+            else
+                clone.Part0, clone.Part1 = copies[a], copies[b]
+            end
+            clone.Parent = copies[link.Parent]
+            if a:IsA("BasePart") and b:IsA("BasePart") then
+                neighbors[a] = neighbors[a] or {}
+                neighbors[b] = neighbors[b] or {}
+                table.insert(neighbors[a], b)
+                table.insert(neighbors[b], a)
+            end
+        end
+    end
+    -- Anchored accessory parts follow their owning limb even during manual scrubbing.
+    local visited = {}
+    local function bind(owner, part)
+        for _, other in ipairs(neighbors[part] or {}) do
+            if not visited[other] and not proxies[other] then
+                visited[other] = true
+                table.insert(followers, {owner = owner, part = copies[other],
+                    offset = owner.CFrame:ToObjectSpace(other.CFrame)})
+                bind(owner, other)
+            end
+        end
+    end
+    for part in pairs(proxies) do bind(part, part) end
+    avatar.Parent = model
+end
+
 local rigTypeConnection
 local childAddedConnection, childRemovedConnection
+local appearanceConnections = {}
+local appearanceVersion = 0
 local function stopWatchingRig()
+    appearanceVersion = appearanceVersion + 1
+    for _, connection in ipairs(appearanceConnections) do connection:Disconnect() end
+    table.clear(appearanceConnections)
     if childAddedConnection then childAddedConnection:Disconnect() childAddedConnection = nil end
     if childRemovedConnection then childRemovedConnection:Disconnect() childRemovedConnection = nil end
     if rigTypeConnection then
@@ -437,19 +535,41 @@ refresh = function()
     local human = rig and rig.Parent and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
     revision = revision + 1
     stopPlayback()
-    proxies = {}
+    proxies, followers = {}, {}
     activeRig = human and rig or nil
     updateButton()
     model:ClearAllChildren()
     if human then
-        local origin = rig:GetPivot()
-        for _, limb in ipairs(rig:GetChildren()) do
-            if limb:IsA("BasePart") and limb.Name ~= "HumanoidRootPart" and limb.Transparency < 1 then
-                proxies[limb] = block(limb.Size, origin:ToObjectSpace(limb.CFrame), limb.Name == "Head" and ink or accent)
+        buildAvatar(rig)
+        local version = appearanceVersion
+        local scheduled = false
+        local function queueAppearance()
+            if scheduled then return end
+            scheduled = true
+            task.defer(function()
+                if appearanceVersion == version and widget.Enabled then refresh() end
+            end)
+        end
+        local function treeChanged(item)
+            if isAppearance(item) or item:IsA("JointInstance") or item:IsA("WeldConstraint") then
+                queueAppearance()
             end
         end
+        table.insert(appearanceConnections, rig.DescendantAdded:Connect(treeChanged))
+        table.insert(appearanceConnections, rig.DescendantRemoving:Connect(treeChanged))
+        for _, item in ipairs(rig:GetDescendants()) do
+            if isAppearance(item) then
+                table.insert(appearanceConnections, item.Changed:Connect(function(property)
+                    if property ~= "CFrame" and property ~= "Position" and property ~= "Orientation"
+                        and property ~= "Transform" and property ~= "Parent" then
+                        queueAppearance()
+                    end
+                end))
+            end
+        end
+    else
+        study()
     end
-    if #model:GetChildren() == 0 then study() end
     local bounds, size = model:GetBoundingBox()
     focus, radius = bounds.Position, math.max(0.5, size.Magnitude * 0.51)
     aim()
@@ -483,6 +603,8 @@ local function sync()
         revision = revision + 1
         stopPlayback()
         stopWatchingRig()
+        model:ClearAllChildren()
+        proxies, followers = {}, {}
     end
 end
 toggle.Click:Connect(function() widget.Enabled = not widget.Enabled end)
