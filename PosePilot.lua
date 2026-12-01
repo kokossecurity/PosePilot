@@ -92,12 +92,161 @@ local prompt = make("TextBox", field, {Name = "Prompt", Position = at(12, 10), S
     MultiLine = true, ClearTextOnFocus = false})
 prompt.Focused:Connect(function() animate(fieldBorder, 0.18, {Color = accent}) end)
 prompt.FocusLost:Connect(function() animate(fieldBorder, 0.18, {Color = line}) end)
-local generate = label(sheet, "GenerateUnavailable", "Generate animation", at(16, 505), wide(32, 39), bold, 14, muted)
-generate.BackgroundTransparency = 0
-generate.BackgroundColor3 = line
-generate.TextXAlignment = Enum.TextXAlignment.Center
+local http = game:GetService("HttpService")
+local history = game:GetService("ChangeHistoryService")
+local runService = game:GetService("RunService")
+local busy, activeRig, revision = false, nil, 0
+local proxies = {}
+local playback
+
+local generate = make("TextButton", sheet, {Name = "Generate", Position = at(16, 505), Size = wide(32, 39),
+    BackgroundColor3 = line, BorderSizePixel = 0, Text = "Generate animation", Font = bold,
+    TextSize = 14, TextColor3 = ink, AutoButtonColor = false})
 round(generate, 8)
-label(sheet, "Availability", "Generation unavailable in this design preview", at(17, 548), wide(34, 17), plain, 11, muted)
+local feedback = label(sheet, "Feedback", "", at(17, 548), wide(34, 40), plain, 12, muted)
+feedback.TextWrapped = true
+feedback.TextTruncate = Enum.TextTruncate.None
+label(sheet, "EndpointLabel", "AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
+local endpoint = make("TextBox", sheet, {Position = at(16, 626), Size = wide(32, 33),
+    BackgroundColor3 = panel, BorderSizePixel = 0, TextColor3 = ink, Font = mono, TextSize = 12,
+    Text = plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "https://your-worker.workers.dev",
+    ClearTextOnFocus = false})
+round(endpoint, 6)
+scroll.CanvasSize = at(0, 675)
+sheet.Size = wide(0, 675)
+local function updateButton()
+    local ready = activeRig and prompt.Text:find("%S") and endpoint.Text:find("%S") and not busy
+    generate.Active = ready and true or false
+    generate.BackgroundColor3 = ready and accent or line
+    generate.TextColor3 = ready and base or muted
+    generate.Text = busy and "Generating..." or "Generate animation"
+end
+endpoint.FocusLost:Connect(function() plugin:SetSetting("WorkerUrl", endpoint.Text) end)
+endpoint:GetPropertyChangedSignal("Text"):Connect(updateButton)
+prompt:GetPropertyChangedSignal("Text"):Connect(updateButton)
+
+local function stopPlayback()
+    if playback then playback:Disconnect() playback = nil end
+end
+
+-- Visit parent joints first so both Studio poses and the viewport use the real rig hierarchy.
+local function skeleton(rig)
+    local root = rig:FindFirstChild("HumanoidRootPart")
+    assert(root and root:IsA("BasePart"), "Missing HumanoidRootPart.")
+    local children, joints, seen = {}, {}, {[root.Name] = true}
+    for _, motor in ipairs(rig:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1
+            and motor.Part0.Parent == rig and motor.Part1.Parent == rig then
+            local parent = motor.Part0
+            children[parent] = children[parent] or {}
+            table.insert(children[parent], motor)
+        end
+    end
+    local function visit(parent)
+        for _, motor in ipairs(children[parent] or {}) do
+            assert(not seen[motor.Part1.Name], "Rig contains duplicate joint targets.")
+            seen[motor.Part1.Name] = true
+            table.insert(joints, motor)
+            visit(motor.Part1)
+        end
+    end
+    visit(root)
+    assert(#joints > 0, "Rig has no connected Motor6D joints.")
+    return root, joints, seen
+end
+
+local function rotations(frames, seen, rootName)
+    assert(type(frames) == "table" and #frames >= 2 and #frames <= 16, "Invalid frame count.")
+    local last = -1
+    for _, frameData in ipairs(frames) do
+        local t = frameData.t
+        assert(type(t) == "number" and t > last and t <= 10 and (last >= 0 or t == 0), "Invalid timing.")
+        last = t
+        assert(type(frameData.pose) == "table", "Missing pose.")
+        for name, a in pairs(frameData.pose) do
+            assert(seen[name] and name ~= rootName and type(a) == "table" and #a == 3, "Pose does not match rig.")
+            for i = 1, 3 do
+                assert(type(a[i]) == "number" and math.abs(a[i]) <= 180, "Invalid joint angle.")
+            end
+            frameData.pose[name] = CFrame.Angles(math.rad(a[1]), math.rad(a[2]), math.rad(a[3]))
+        end
+    end
+end
+
+local function saveClip(rig, root, joints, frames, name)
+    local sequence = Instance.new("KeyframeSequence")
+    sequence.Name = name
+    for _, data in ipairs(frames) do
+        local frame = make("Keyframe", sequence, {Time = data.t})
+        local poses = {[root] = make("Pose", frame, {Name = root.Name})}
+        for _, joint in ipairs(joints) do
+            local part = joint.Part1
+            poses[part] = make("Pose", poses[joint.Part0], {Name = part.Name,
+                CFrame = data.pose[part.Name] or CFrame.identity, EasingStyle = Enum.PoseEasingStyle.Linear})
+        end
+    end
+    local folder = rig:FindFirstChild("AnimSaves")
+    assert(not folder or folder:IsA("Folder") or folder:IsA("ObjectValue"), "AnimSaves name is already in use.")
+    local rec = history:TryBeginRecording("PosePilotGenerate")
+    assert(rec, "Finish the current Studio edit and try again.")
+    if not folder then folder = make("Folder", rig, {Name = "AnimSaves"}) end
+    sequence.Parent = folder
+    history:FinishRecording(rec, Enum.FinishRecordingOperation.Commit)
+end
+
+local function playClip(rig, root, joints, frames)
+    stopPlayback()
+    local rootCF = rig:GetPivot():ToObjectSpace(root.CFrame)
+    local start = os.clock()
+    local i = 1
+    playback = runService.Heartbeat:Connect(function()
+        local t = math.min(os.clock() - start, frames[#frames].t)
+        while i < #frames - 1 and t > frames[i+1].t do i = i + 1 end
+        local a, b = frames[i], frames[i+1]
+        local alpha = (t - a.t) / (b.t - a.t)
+        local world = {[root] = rootCF}
+        for _, joint in ipairs(joints) do
+            local part = joint.Part1
+            if not part or not world[joint.Part0] then stopPlayback() return end
+            local first = a.pose[part.Name] or CFrame.identity
+            local second = b.pose[part.Name] or CFrame.identity
+            world[part] = world[joint.Part0] * joint.C0 * first:Lerp(second, alpha) * joint.C1:Inverse()
+            if proxies[part] then proxies[part].CFrame = world[part] end
+        end
+        if t >= frames[#frames].t then stopPlayback() end
+    end)
+end
+
+generate.Activated:Connect(function()
+    if busy or not activeRig or not prompt.Text:find("%S") then return end
+    local url = endpoint.Text:match("^%s*(https://[%w%.%-]+)/*%s*$")
+    if not url then feedback.Text = "Enter the HTTPS base URL for your PosePilot Worker." return end
+    local description = prompt.Text:match("^%s*(.-)%s*$")
+    if #description > 800 then feedback.Text = "Shorten the prompt to 800 bytes." return end
+    local rig, originalRevision = activeRig, revision
+    local rigType = rig:FindFirstChildOfClass("Humanoid").RigType.Name
+    busy = true
+    updateButton()
+    feedback.Text = "Building keyframes..."
+    local ok, err = pcall(function()
+        local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
+            Headers = {["Content-Type"] = "application/json"},
+            Body = http:JSONEncode({rig = rigType, prompt = description})})
+        local data = http:JSONDecode(response.Body)
+        assert(response.Success, data.error or "AI request failed.")
+        assert(revision == originalRevision and rig.Parent and widget.Enabled, "Selection changed. Result discarded.")
+        local root, joints, seen = skeleton(rig)
+        rotations(data.frames, seen, root.Name)
+        local lastByte = utf8.offset(description, 41)
+        local name = description:sub(1, lastByte and lastByte - 1 or -1):gsub("%s+", " ")
+        saveClip(rig, root, joints, data.frames, name)
+        feedback.Text = "Saved to " .. rig.Name .. " / AnimSaves."
+        playClip(rig, root, joints, data.frames)
+    end)
+    busy = false
+    if not ok then feedback.Text = tostring(err):gsub("^.-:%d+: ", "") end
+    updateButton()
+end)
 
 local focus, radius = Vector3.zero, 4
 local angle = make("NumberValue", widget, {Value = 30})
@@ -144,12 +293,17 @@ local function refresh()
     local items = Selection:Get()
     local rig = #items == 1 and items[1]
     local human = rig and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
+    revision = revision + 1
+    stopPlayback()
+    proxies = {}
+    activeRig = human and rig or nil
+    updateButton()
     model:ClearAllChildren()
     if human then
         local origin = rig:GetPivot()
         for _, limb in ipairs(rig:GetChildren()) do
             if limb:IsA("BasePart") and limb.Name ~= "HumanoidRootPart" and limb.Transparency < 1 then
-                block(limb.Size, origin:ToObjectSpace(limb.CFrame), limb.Name == "Head" and ink or accent)
+                proxies[limb] = block(limb.Size, origin:ToObjectSpace(limb.CFrame), limb.Name == "Head" and ink or accent)
             end
         end
     end
@@ -160,6 +314,7 @@ local function refresh()
     rigName.Text = human and rig.Name or "Pose study"
     if human then
         local function showType()
+            revision = revision + 1
             local rigType = human.RigType.Name
             badge.Text = rigType
             status.Text = "Detected " .. rigType .. " rig"
@@ -182,11 +337,16 @@ local selectionConnection = Selection.SelectionChanged:Connect(function()
 end)
 local function sync()
     toggle:SetActive(widget.Enabled)
-    if widget.Enabled then refresh() else stopWatchingRig() end
+    if widget.Enabled then refresh() else
+        revision = revision + 1
+        stopPlayback()
+        stopWatchingRig()
+    end
 end
 toggle.Click:Connect(function() widget.Enabled = not widget.Enabled end)
 widget:GetPropertyChangedSignal("Enabled"):Connect(sync)
 plugin.Unloading:Connect(function()
+    stopPlayback()
     selectionConnection:Disconnect()
     stopWatchingRig()
 end)
