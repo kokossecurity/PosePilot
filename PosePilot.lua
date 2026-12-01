@@ -86,7 +86,7 @@ local field = frame(sheet, "PromptField", at(16, 402), wide(32, 89), panel)
 round(field, 9)
 local fieldBorder = border(field, line)
 local prompt = make("TextBox", field, {Name = "Prompt", Position = at(12, 10), Size = UDim2.new(1, -24, 1, -20),
-    BackgroundTransparency = 1, Text = "", PlaceholderText = "Describe a motion for the selected rig...",
+    BackgroundTransparency = 1, Text = "", PlaceholderText = "Try: slowly wave your left arm twice",
     PlaceholderColor3 = muted, TextColor3 = ink, Font = plain, TextSize = 14, TextWrapped = true,
     TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
     MultiLine = true, ClearTextOnFocus = false})
@@ -107,10 +107,10 @@ local feedback = label(sheet, "Feedback", "", at(17, 548), wide(34, 40), plain, 
 feedback.TextWrapped = true
 feedback.TextTruncate = Enum.TextTruncate.None
 local releaseOrigin = "" -- Set by package_plugin.py for distribution.
-local endpointLabel = label(sheet, "EndpointLabel", "AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
+local endpointLabel = label(sheet, "EndpointLabel", "Optional AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
 local endpoint = make("TextBox", sheet, {Position = at(16, 626), Size = wide(32, 33),
     BackgroundColor3 = panel, BorderSizePixel = 0, TextColor3 = ink, Font = mono, TextSize = 12,
-    Text = releaseOrigin ~= "" and releaseOrigin or plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "https://your-worker.workers.dev",
+    Text = releaseOrigin ~= "" and releaseOrigin or plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "Leave blank for built-in motions",
     ClearTextOnFocus = false})
 round(endpoint, 6)
 local selfHosted = releaseOrigin == ""
@@ -120,7 +120,7 @@ local contentHeight = selfHosted and 675 or 598
 scroll.CanvasSize = at(0, contentHeight)
 sheet.Size = wide(0, contentHeight)
 local function updateButton()
-    local ready = activeRig and prompt.Text:find("%S") and endpoint.Text:find("%S") and not busy
+    local ready = activeRig and prompt.Text:find("%S") and not busy
     generate.Active = ready and true or false
     generate.BackgroundColor3 = ready and accent or line
     generate.TextColor3 = ready and base or muted
@@ -222,10 +222,105 @@ local function playClip(rig, root, joints, frames)
     end)
 end
 
+-- Train a tiny bag-of-words intent model from labeled phrases at startup.
+-- Ignore terms shared by all intents and require meaningful evidence for a match.
+local examples = {
+    wave = {"wave waves waving hello", "greet a friend with a hand gesture", "wave goodbye in greeting"},
+    punch = {"punch punches punching jab jabs uppercut", "throw a boxing strike", "strike forward with a fist"},
+    nod = {"nod nods nodding yes", "dip your chin in agreement", "agree with a head bob"},
+    bow = {"bow bows bowing curtsy", "bend at the waist", "lean forward respectfully"},
+    walk = {"walk walks walking stride", "march marching on the spot", "take relaxed footsteps"},
+    run = {"run runs running sprint sprinting", "jog jogging at speed", "dash at a racing pace"},
+    kick = {"kick kicks kicking", "strike with a foot", "extend a leg forward"},
+}
+local stopWords = {a=true, an=true, the=true, at=true, with=true, your=true, on=true, of=true, forward=true}
+stopWords["in"] = true
+local profiles, frequency, classes = {}, {}, 0
+for motion, phrases in pairs(examples) do
+    local counts = {}
+    for _, phrase in ipairs(phrases) do
+        for word in phrase:gmatch("%a+") do
+            if not stopWords[word] then counts[word] = (counts[word] or 0) + 1 end
+        end
+    end
+    profiles[motion] = counts
+    classes = classes + 1
+    for word in pairs(counts) do frequency[word] = (frequency[word] or 0) + 1 end
+end
+
+local function localFrames(description, rigType)
+    local words = {}
+    for word in description:lower():gmatch("%a+") do words[word] = true end
+    local motion, best, second = nil, 0, 0
+    for name, profile in pairs(profiles) do
+        local score = 0
+        for word in pairs(words) do
+            if profile[word] then
+                score = score + math.log(classes / frequency[word]) * (1 + math.log(profile[word]))
+            end
+        end
+        if score > best then
+            motion, best, second = name, score, best
+        else
+            second = math.max(second, score)
+        end
+    end
+    assert(best >= math.log(classes), "Try wave, punch, nod, bow, walk, run, or kick in offline mode.")
+    assert(best > second * 1.15, "Describe one motion at a time in offline mode.")
+    local side = words.left and "Left" or "Right"
+    local mirror = side == "Left" and -1 or 1
+    local modern = rigType == "R15"
+    local function limb(which, arm)
+        if modern then return which .. (arm and "UpperArm" or "UpperLeg") end
+        return which .. (arm and " Arm" or " Leg")
+    end
+    local arm, leg = limb(side, true), limb(side, false)
+    local spine = modern and "UpperTorso" or "Torso"
+    local tempo = (words.quick or words.quickly or words.fast) and 0.65
+        or ((words.slow or words.slowly) and 1.65 or 1)
+    local count = words.twice and 2 or (words.thrice and 3 or 1)
+    local frames = {{t = 0, pose = {}}}
+    local elapsed = 0
+    local function key(delta, pose)
+        elapsed = elapsed + delta * tempo
+        table.insert(frames, {t = elapsed, pose = pose})
+    end
+    for _ = 1, count do
+        if motion == "wave" then
+            for _, tilt in ipairs({115, 150, 115}) do
+                local pose = {[arm] = {12, 0, mirror * tilt}}
+                if modern then pose[side .. "LowerArm"] = {18, 0, 0} end
+                key(0.23, pose)
+            end
+        elseif motion == "punch" then
+            key(0.26, {[arm] = {-18, 0, mirror * 12}, [spine] = {0, mirror * 18, 0}})
+            key(0.11, {[arm] = {88, 0, 0}, [spine] = {0, -mirror * 15, 0}})
+        elseif motion == "kick" then
+            key(0.22, {[leg] = {28, 0, 0}, [spine] = {-7, 0, 0}})
+            key(0.14, {[leg] = {77, 0, 0}, [spine] = {12, 0, 0}})
+        elseif motion == "bow" or motion == "nod" then
+            local pose = motion == "bow" and {[spine] = {-38, 0, 0}, Head = {-8, 0, 0}} or {Head = {-24, 0, 0}}
+            key(0.26, pose)
+            key(0.1, table.clone(pose))
+        else
+            local swing = motion == "run" and 48 or 26
+            for _, direction in ipairs({1, -1}) do
+                local a = direction * swing
+                key(motion == "run" and 0.17 or 0.29, {
+                    [limb("Left", true)] = {a, 0, 0}, [limb("Right", true)] = {-a, 0, 0},
+                    [limb("Left", false)] = {-a, 0, 0}, [limb("Right", false)] = {a, 0, 0},
+                })
+            end
+        end
+        key(0.24, {})
+    end
+    return frames
+end
+
 generate.Activated:Connect(function()
     if busy or not activeRig or not prompt.Text:find("%S") then return end
     local url = endpoint.Text:match("^%s*(https://[%w%.%-]+)/*%s*$")
-    if not url then feedback.Text = "Enter the HTTPS base URL for your PosePilot Worker." return end
+    if endpoint.Text:find("%S") and not url then feedback.Text = "Enter the HTTPS base URL for your PosePilot Worker." return end
     local description = prompt.Text:match("^%s*(.-)%s*$")
     if #description > 800 then feedback.Text = "Shorten the prompt to 800 bytes." return end
     local rig, originalRevision = activeRig, revision
@@ -234,19 +329,36 @@ generate.Activated:Connect(function()
     updateButton()
     feedback.Text = "Building keyframes..."
     local ok, err = pcall(function()
-        local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
-            Headers = {["Content-Type"] = "application/json"},
-            Body = http:JSONEncode({rig = rigType, prompt = description})})
-        local data = http:JSONDecode(response.Body)
-        assert(response.Success, data.error or "AI request failed.")
+        local frames
+        if url then
+            local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
+                Headers = {["Content-Type"] = "application/json"},
+                Body = http:JSONEncode({rig = rigType, prompt = description})})
+            local data = http:JSONDecode(response.Body)
+            assert(response.Success, data.error or "AI request failed.")
+            frames = data.frames
+        else
+            frames = localFrames(description, rigType)
+        end
         assert(revision == originalRevision and rig.Parent and widget.Enabled, "Selection changed. Result discarded.")
         local root, joints, seen = skeleton(rig)
-        rotations(data.frames, seen, root.Name)
+        rotations(frames, seen, root.Name)
+        if not url then
+            for _, frame in ipairs(frames) do
+                for _, joint in ipairs(joints) do
+                    local name = joint.Part1.Name
+                    if frame.pose[name] then
+                        local basis = joint.C1.Rotation
+                        frame.pose[name] = basis:Inverse() * frame.pose[name] * basis
+                    end
+                end
+            end
+        end
         local lastByte = utf8.offset(description, 41)
         local name = description:sub(1, lastByte and lastByte - 1 or -1):gsub("%s+", " ")
-        saveClip(rig, root, joints, data.frames, name)
+        saveClip(rig, root, joints, frames, name)
         feedback.Text = "Saved to " .. rig.Name .. " / AnimSaves."
-        playClip(rig, root, joints, data.frames)
+        playClip(rig, root, joints, frames)
     end)
     busy = false
     if not ok then feedback.Text = tostring(err):gsub("^.-:%d+: ", "") end
