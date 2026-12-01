@@ -1,6 +1,6 @@
 # PosePilot
 
-Generate short, editable Roblox animations from a motion prompt. Select one standard R6 or R15 model with Motor6D joints. PosePilot detects the rig type, builds a KeyframeSequence under the rig's AnimSaves container, and plays the generated movement once in its docked preview. Studio Undo removes the generated sequence.
+Generate short, editable Roblox animations from a motion prompt. Select one standard R6 or R15 model with Motor6D or AnimationConstraint joints. PosePilot detects the rig type, builds a KeyframeSequence under the rig's AnimSaves container, and plays the generated movement once in its docked preview. Studio Undo removes the generated sequence.
 
 ## Install and try it
 

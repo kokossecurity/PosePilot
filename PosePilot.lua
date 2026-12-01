@@ -139,12 +139,20 @@ local function skeleton(rig)
     local root = rig:FindFirstChild("HumanoidRootPart")
     assert(root and root:IsA("BasePart"), "Missing HumanoidRootPart.")
     local children, joints, seen = {}, {}, {[root.Name] = true}
-    for _, motor in ipairs(rig:GetDescendants()) do
-        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1
-            and motor.Part0.Parent == rig and motor.Part1.Parent == rig then
-            local parent = motor.Part0
+    for _, item in ipairs(rig:GetDescendants()) do
+        local joint
+        if item:IsA("Motor6D") then
+            joint = item
+        elseif item:IsA("AnimationConstraint") then
+            local a, b = item.Attachment0, item.Attachment1
+            if a and b and a.Parent and b.Parent and a.Parent:IsA("BasePart") and b.Parent:IsA("BasePart") then
+                joint = {Part0 = a.Parent, Part1 = b.Parent, C0 = a.CFrame, C1 = b.CFrame}
+            end
+        end
+        if joint and joint.Part0 and joint.Part1 and joint.Part0.Parent == rig and joint.Part1.Parent == rig then
+            local parent = joint.Part0
             children[parent] = children[parent] or {}
-            table.insert(children[parent], motor)
+            table.insert(children[parent], joint)
         end
     end
     local function visit(parent)
@@ -156,7 +164,7 @@ local function skeleton(rig)
         end
     end
     visit(root)
-    assert(#joints > 0, "Rig has no connected Motor6D joints.")
+    assert(#joints > 0, "No motor or animation constraint connects HumanoidRootPart to this rig. Try a Studio Rig Generator character.")
     return root, joints, seen
 end
 
