@@ -48,15 +48,15 @@ export default {
     const messages: Chat = [
       {role: "system", content: "Author a short Roblox animation as JSON only. Format: " +
         '{"frames":[{"t":0,"pose":{}},{"t":0.5,"pose":{"Head":[0,15,0]}}]}. ' +
-        "Use 3 to 10 distinct poses, increasing times in seconds starting at zero, duration <=10. " +
+        "Design the beat timing and weight shifts before encoding 3 to 16 poses, increasing times in seconds starting at zero, duration <=10. " +
         "Angles are Motor6D-local XYZ degrees from rest, -180 to 180; absent parts reset to neutral. " +
-        "Create anticipation, action and recovery that fit the motion. Allowed body part names: " + parts.join(", ")},
+        "Use anticipation and follow-through. For runs alternate contact, compression, passing and flight. Use knees, ankles and elbows if available, keep supporting joints posed, and close requested loops. Allowed body part names: " + parts.join(", ")},
       {role: "user", content: body.prompt.trim()}
     ]
-    const input = {messages, max_tokens: 2400, response_format: {type: "json_object"}}
+    const input = {messages, max_tokens: 4200, response_format: {type: "json_object"}}
     let content
     try {
-      const result = await env.AI.run("@cf/qwen/qwen3.8-27b", {...input, reasoning_effort: "low"})
+      const result = await env.AI.run("@cf/qwen/qwen3.8-27b", {...input, reasoning_effort: "medium"})
       content = result.choices?.[0]?.message.content
     } catch (error) {
       if (!quota(error)) return reply(502, {error: "AI service unavailable. Try again later."})

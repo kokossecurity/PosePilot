@@ -109,10 +109,10 @@ local feedback = label(sheet, "Feedback", "", at(17, 548), wide(34, 40), plain, 
 feedback.TextWrapped = true
 feedback.TextTruncate = Enum.TextTruncate.None
 local releaseOrigin = "" -- Set by package_plugin.py for distribution.
-local endpointLabel = label(sheet, "EndpointLabel", "Optional AI worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
+local endpointLabel = label(sheet, "EndpointLabel", "Generator: ollama or Worker URL", at(17, 601), wide(34, 20), plain, 13, muted)
 local endpoint = make("TextBox", sheet, {Position = at(16, 626), Size = wide(32, 33),
     BackgroundColor3 = panel, BorderSizePixel = 0, TextColor3 = ink, Font = mono, TextSize = 12,
-    Text = releaseOrigin ~= "" and releaseOrigin or plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "Leave blank for built-in motions",
+    Text = releaseOrigin ~= "" and releaseOrigin or plugin:GetSetting("WorkerUrl") or "", PlaceholderText = "Blank: presets  |  ollama: local AI",
     ClearTextOnFocus = false})
 round(endpoint, 6)
 local selfHosted = releaseOrigin == ""
@@ -126,7 +126,16 @@ local function updateButton()
     generate.Active = ready and true or false
     generate.BackgroundColor3 = ready and accent or line
     generate.TextColor3 = ready and base or muted
-    generate.Text = busy and "Generating..." or "Generate animation"
+    local provider = endpoint.Text:match("^%s*(.-)%s*$")
+    if busy then
+        generate.Text = "Generating..."
+    elseif provider == "" then
+        generate.Text = "Generate preset"
+    elseif provider:lower() == "ollama" then
+        generate.Text = "Generate with Ollama"
+    else
+        generate.Text = "Generate with hosted AI"
+    end
 end
 endpoint.FocusLost:Connect(function() plugin:SetSetting("WorkerUrl", endpoint.Text) end)
 endpoint:GetPropertyChangedSignal("Text"):Connect(updateButton)
@@ -170,8 +179,8 @@ local function skeleton(rig)
     return root, joints, seen
 end
 
-local function rotations(frames, seen, rootName)
-    assert(type(frames) == "table" and #frames &gt;= 2 and #frames &lt;= 16, "Invalid frame count.")
+local function rotations(frames, seen, rootName, limit)
+    assert(type(frames) == "table" and #frames &gt;= 2 and #frames &lt;= limit, "Invalid frame count.")
     local last = -1
     for _, frameData in ipairs(frames) do
         local t = frameData.t
@@ -262,6 +271,53 @@ for motion, phrases in pairs(examples) do
     for word in pairs(counts) do frequency[word] = (frequency[word] or 0) + 1 end
 end
 
+-- One half-stride in limb-local degrees. Mirror it for the other foot.
+local runPhases = {
+    -- forward thigh, forward shin, trailing thigh, trailing shin, forward ankle, trailing ankle
+    {42, -12, -30, -58, -10, 22}, -- contact
+    {24, -45, -35, -86, 10, 28},  -- compression
+    {-4, -26, 19, -94, 8, 16},    -- passing
+    {-28, -8, 47, -38, 22, -6},   -- flight
+}
+
+local function runFrames(modern, tempo, cycles)
+    local frames = {}
+    local function phase(data, side, t)
+        local other = side == "Left" and "Right" or "Left"
+        local sign = side == "Left" and -1 or 1
+        local pose = {}
+        if modern then
+            pose[side .. "UpperLeg"] = {data[1], 0, 0}
+            pose[side .. "LowerLeg"] = {data[2], 0, 0}
+            pose[side .. "Foot"] = {data[5], 0, 0}
+            pose[other .. "UpperLeg"] = {data[3], 0, 0}
+            pose[other .. "LowerLeg"] = {data[4], 0, 0}
+            pose[other .. "Foot"] = {data[6], 0, 0}
+            pose[side .. "UpperArm"] = {-data[1] * 0.75, 0, 0}
+            pose[other .. "UpperArm"] = {-data[3] * 0.75, 0, 0}
+            pose[side .. "LowerArm"] = {58 - data[1] * 0.2, 0, 0}
+            pose[other .. "LowerArm"] = {58 - data[3] * 0.2, 0, 0}
+            pose.LowerTorso = {-5, sign * data[1] * 0.1, 0}
+            pose.UpperTorso = {-8, -sign * data[1] * 0.2, 0}
+        else
+            pose[side .. " Leg"] = {data[1], 0, 0}
+            pose[other .. " Leg"] = {data[3], 0, 0}
+            pose[side .. " Arm"] = {-data[1] * 0.8, 0, 0}
+            pose[other .. " Arm"] = {-data[3] * 0.8, 0, 0}
+            pose.Torso = {-9, -sign * data[1] * 0.1, 0}
+        end
+        pose.Head = {5, 0, 0}
+        table.insert(frames, {t = t, pose = pose})
+    end
+    for _ = 1, cycles do
+        for _, side in ipairs({"Left", "Right"}) do
+            for _, data in ipairs(runPhases) do phase(data, side, #frames * 0.085 * tempo) end
+        end
+    end
+    phase(runPhases[1], "Left", #frames * 0.085 * tempo)
+    return frames
+end
+
 local function localFrames(description, rigType)
     local words = {}
     for word in description:lower():gmatch("%a+") do words[word] = true end
@@ -293,6 +349,7 @@ local function localFrames(description, rigType)
     local tempo = (words.quick or words.quickly or words.fast) and 0.65
         or ((words.slow or words.slowly) and 1.65 or 1)
     local count = words.twice and 2 or (words.thrice and 3 or 1)
+    if motion == "run" then return runFrames(modern, tempo, count) end
     local frames = {{t = 0, pose = {}}}
     local elapsed = 0
     local function key(delta, pose)
@@ -317,10 +374,10 @@ local function localFrames(description, rigType)
             key(0.26, pose)
             key(0.1, table.clone(pose))
         else
-            local swing = motion == "run" and 48 or 26
+            local swing = 26
             for _, direction in ipairs({1, -1}) do
                 local a = direction * swing
-                key(motion == "run" and 0.17 or 0.29, {
+                key(0.29, {
                     [limb("Left", true)] = {a, 0, 0}, [limb("Right", true)] = {-a, 0, 0},
                     [limb("Left", false)] = {-a, 0, 0}, [limb("Right", false)] = {a, 0, 0},
                 })
@@ -329,6 +386,44 @@ local function localFrames(description, rigType)
         key(0.24, {})
     end
     return frames
+end
+
+local function ollamaChat(systemMessage, request, tokenBudget)
+    local response = http:RequestAsync({
+        Url = "http://127.0.0.1:11434/api/chat", Method = "POST",
+        Headers = {["Content-Type"] = "application/json"},
+        Body = http:JSONEncode({model = "qwen2.5-coder:7b", stream = false, format = "json",
+            options = {num_predict = tokenBudget, temperature = 0.35},
+            messages = {{role = "system", content = systemMessage}, {role = "user", content = request}}}),
+    })
+    local data = http:JSONDecode(response.Body)
+    assert(response.Success, data.error or "Ollama request failed.")
+    assert(data.message and type(data.message.content) == "string", "Ollama returned no animation data.")
+    return http:JSONDecode(data.message.content)
+end
+
+local function plannedLocalClip(rig, rigType, description, originalRevision)
+    local _, joints = skeleton(rig)
+    local names = {}
+    for _, joint in ipairs(joints) do table.insert(names, joint.Part1.Name) end
+    local brief = rigType .. " rig. Available parts: " .. table.concat(names, ", ") .. ". Motion: " .. description
+    feedback.Text = "Ollama: planning timing and poses (1/2)..."
+    local plan = ollamaChat("Storyboard a short Roblox animation. Return JSON with a beats array of 3-10 concise strings. " ..
+        "Each beat specifies time, weight shift, leading joints and follow-through. For a run, use alternating " ..
+        "contact, compression, passing and flight. Match requested tempo, style and repetition.", brief, 900)
+    assert(type(plan.beats) == "table" and #plan.beats &gt;= 3 and #plan.beats &lt;= 10, "Ollama returned an incomplete motion plan.")
+    for _, beat in ipairs(plan.beats) do
+        assert(type(beat) == "string" and #beat &gt; 0 and #beat &lt;= 650, "Invalid storyboard beat.")
+    end
+    assert(revision == originalRevision and widget.Enabled, "Selection changed. Result discarded.")
+    feedback.Text = "Ollama: turning the plan into keyframes (2/2)..."
+    local clip = ollamaChat("Animate the approved storyboard. Return JSON only: " ..
+        '{"frames":[{"t":0,"pose":{"Head":[0,0,0]}}]}. Supply 3-16 frames, time increasing from 0 to at most 10 seconds. ' ..
+        "Use exact part names. Values are limb-local XYZ degree rotations from rest within [-180,180]. " ..
+        "Missing joints reset to neutral at each frame. Keep supporting limbs posed between beats. " ..
+        "Use elbows, knees and ankles where available. Mirror contrasting phases; match first and final poses for a loop.",
+        brief .. "\nStoryboard: " .. http:JSONEncode(plan.beats), 3400)
+    return clip.frames
 end
 
 local function selectedRig(items)
@@ -349,7 +444,11 @@ local refresh
 generate.Activated:Connect(function()
     if busy or not activeRig or not prompt.Text:find("%S") then return end
     local url = endpoint.Text:match("^%s*(https://[%w%.%-]+)/*%s*$")
-    if endpoint.Text:find("%S") and not url then feedback.Text = "Enter the HTTPS base URL for your PosePilot Worker." return end
+    local useOllama = endpoint.Text:lower():match("^%s*ollama%s*$") ~= nil
+    if endpoint.Text:find("%S") and not url and not useOllama then
+        feedback.Text = "Enter ollama, an HTTPS Worker URL, or leave blank for presets."
+        return
+    end
     local description = prompt.Text:match("^%s*(.-)%s*$")
     if #description &gt; 800 then feedback.Text = "Shorten the prompt to 800 bytes." return end
     local rig, originalRevision = activeRig, revision
@@ -365,7 +464,10 @@ generate.Activated:Connect(function()
     feedback.Text = "Building keyframes..."
     local ok, err = pcall(function()
         local frames
-        if url then
+        if useOllama then
+            frames = plannedLocalClip(rig, rigType, description, originalRevision)
+        elseif url then
+            feedback.Text = "Hosted AI: designing the motion..."
             local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
                 Headers = {["Content-Type"] = "application/json"},
                 Body = http:JSONEncode({rig = rigType, prompt = description})})
@@ -377,7 +479,7 @@ generate.Activated:Connect(function()
         end
         assert(revision == originalRevision and rig.Parent and widget.Enabled, "Selection changed. Result discarded.")
         local root, joints, seen = skeleton(rig)
-        rotations(frames, seen, root.Name)
+        rotations(frames, seen, root.Name, (url or useOllama) and 16 or 25)
         if not url then
             for _, frame in ipairs(frames) do
                 for _, joint in ipairs(joints) do
