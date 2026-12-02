@@ -57,3 +57,21 @@ test("validates changes in effective joint orientation over the clip", async () 
     assert.equal((await call(() => output({frames}))).status, status, JSON.stringify(poses))
   }
 })
+
+test("hosted timeline requires a review of the draft, and returns the corrected poses", async () => {
+  const draft = {frames: [{frame: 0, pose: {}}, {frame: 20, pose: {RightHand: [0,20,0]}}]}
+  const frames = [...draft.frames, {frame: 40, pose: {RightHand: [0,-15,0], Head: [0,10,0]}}]
+  const request = {timeline: true, rig: "R15", prompt: "Wave at frame 20, reverse at frame 40"}
+  for (const [review, status] of [[{approved:true, frames},200], [{approved:false,frames},422],
+    [{approved:true,frames:[draft.frames[0],{frame:20,pose:{Tail:[1,0,0]}}]},502]]) {
+    let calls = 0
+    const response = await call((_model, input) => {
+      if (++calls === 1) return output(draft)
+      assert.deepEqual(JSON.parse(input.messages[1].content), {prompt:request.prompt,draft})
+      return output(review)
+    }, request)
+    assert.equal(calls, 2)
+    assert.equal(response.status, status)
+    if (status === 200) assert.deepEqual(await response.json(), {reviewed:true,frames})
+  }
+})

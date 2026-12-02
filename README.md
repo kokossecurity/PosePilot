@@ -12,9 +12,13 @@ Generate short, editable Roblox animations from a motion prompt. Select one stan
 
 With an empty Worker URL, generation runs inside Studio using procedural keyframes. Supported motions are wave, punch, kick, nod, bow, walk and run, one per prompt. Add left/right for one-sided gestures, fast/slow for speed, or twice/thrice for repeats. For more open-ended prompts, enter a deployed AI Worker origin in the optional field.
 
+## Timed motions
+
+In AI mode, specify exact frames at 30 FPS, with frame 0 as the start. For example: “At frame 20 raise the right hand to chest level, turn the head at frame 30, then extend the hand forward at frame 40.” Each joint interpolates between its own keys and holds its final pose. R6 uses the entire arm for hand gestures. PosePilot checks the reviewed timeline before creating Studio keyframes. The updated hosted path requires deploying the matching Worker.
+
 ## Local AI generation
 
-For original motions, start Ollama on the same computer as Studio and install the model with `ollama pull qwen2.5-coder:7b`. Enter **ollama** in the Generator field, click outside it, and select **Generate with Ollama**. Allow the local network request if Studio asks. The plugin calls the model twice: first for a timed storyboard, then for joint keyframes. This mode needs no API key. The blank field still selects the instant preset generator.
+For original motions, start Ollama on the same computer as Studio and install the model with `ollama pull qwen2.5-coder:7b`. Enter **ollama** in the Generator field, click outside it, and select **Generate with Ollama**. Allow the local network request if Studio asks. The plugin requests a storyboard, drafts joint tracks, then asks the model to review and correct the draft before saving. This mode needs no API key. The blank field still selects the instant preset generator.
 
 ## Optional hosted AI backend
 

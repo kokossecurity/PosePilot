@@ -221,7 +221,63 @@ local function samePose(first, second, names)
     return true
 end
 
-local function rotations(frames, seen, rootName, limit)
+local FPS = 30
+local timelineInstructions = "Create sparse joint tracks at 30 FPS. Return JSON {frames:[{frame:0,pose:{}},...]}. " ..
+    "Supply 2-64 sorted distinct integer frame numbers from 0 to 300 starting at 0. Honor requested frames exactly. " ..
+    "Pose maps part names to limb-local XYZ rotation degrees from rest. Each joint interpolates between its own keys and holds its last pose. " ..
+    "For hand position use the shoulder and elbow as well as wrist rotation. On R6 use the whole arm."
+
+local function requestedFrames(text)
+    local result = {}
+    local function record(index) result[tonumber(index)] = true end
+    text = text:lower()
+    for n in text:gmatch("%f[%a]frame%s*#?%s*(%d+)") do record(n) end
+    for _, suffix in ipairs({"st", "nd", "rd", "th"}) do
+        for n in text:gmatch("(%d+)" .. suffix .. "%s+frame%f[%A]") do record(n) end
+    end
+    for n in text:gmatch("at%s+(%d+)%s+frames?%f[%A]") do record(n) end
+    return result
+end
+
+local function timedFrames(keys, description)
+    assert(type(keys) == "table" and #keys >= 2 and #keys <= 64, "Invalid reviewed key count.")
+    local required = requestedFrames(description)
+    local frames, last = {}, -1
+    for i, key in ipairs(keys) do
+        local n = key.frame
+        assert(type(n) == "number" and n % 1 == 0 and n > last and n <= 300 and (i > 1 or n == 0),
+            "Use increasing whole frames from 0 to 300 at 30 FPS.")
+        required[n] = nil
+        frames[i] = {t = n / FPS, pose = key.pose}
+        last = n
+    end
+    local missing = next(required)
+    assert(not missing, "Timeline omitted requested frame " .. tostring(missing))
+    return frames
+end
+
+local function fillTracks(frames, names)
+    -- Only authored keys drive a joint. Other joints' key times sample that same curve.
+    for name in pairs(names) do
+        local from = 1
+        local pose = frames[1].pose[name] or CFrame.identity
+        for i = 2, #frames do
+            local dest = frames[i].pose[name]
+            if dest then
+                for j = from + 1, i - 1 do
+                    local alpha = (frames[j].t - frames[from].t) / (frames[i].t - frames[from].t)
+                    frames[j].pose[name] = pose:Lerp(dest, alpha)
+                end
+                from, pose = i, dest
+            end
+        end
+        if frames[from].pose[name] then
+            for j = from + 1, #frames do frames[j].pose[name] = pose end
+        end
+    end
+end
+
+local function rotations(frames, seen, rootName, limit, sparse)
     assert(type(frames) == "table" and #frames >= 2 and #frames <= limit, "Invalid frame count.")
     local last = -1
     local moved = false
@@ -237,17 +293,20 @@ local function rotations(frames, seen, rootName, limit)
             end
             frameData.pose[name] = CFrame.Angles(math.rad(a[1]), math.rad(a[2]), math.rad(a[3]))
         end
-        if not moved and not samePose(frames[1].pose, frameData.pose, seen) then moved = true end
+    end
+    if sparse then fillTracks(frames, seen) end
+    for i = 2, #frames do
+        if not samePose(frames[1].pose, frames[i].pose, seen) then moved = true break end
     end
     assert(moved, "All keyframes have the same pose. Try a prompt with a distinct movement.")
 end
 
-local function closeLoop(frames, names)
+local function closeLoop(frames, names, exactTiming)
     local first, last = frames[1], frames[#frames]
     if samePose(first.pose, last.pose, names) then return end
     local gap = math.min(last.t / (#frames - 1), 0.25)
     local duration = last.t + gap
-    if duration > 10 then
+    if duration > 10 and not exactTiming then
         for _, frame in ipairs(frames) do frame.t = frame.t * (10 / duration) end
         duration = 10
     end
@@ -260,6 +319,7 @@ local function saveClip(rig, root, joints, frames, name, looped)
     sequence.Loop = looped
     for _, data in ipairs(frames) do
         local frame = make("Keyframe", sequence, {Time = data.t})
+        frame.Name = "Frame " .. math.floor(data.t * FPS + 0.5)
         local poses = {[root] = make("Pose", frame, {Name = root.Name})}
         for _, joint in ipairs(joints) do
             local part = joint.Part1
@@ -469,7 +529,7 @@ local function plannedLocalClip(rig, rigType, description, originalRevision, loo
     for _, joint in ipairs(joints) do table.insert(names, joint.Part1.Name) end
     local brief = rigType .. " rig. Available parts: " .. table.concat(names, ", ") .. ". Motion: " .. description
     brief = brief .. (looped and " Make a seamless loop." or " Output a one-shot clip.")
-    feedback.Text = "Ollama: planning timing and poses (1/2)..."
+    feedback.Text = "Ollama: planning timing and poses (1/3)..."
     local plan = ollamaChat("Storyboard a short Roblox animation. Return JSON with a beats array of 3-10 concise strings. " ..
         "Each beat specifies time, weight shift, leading joints and follow-through. For a run, use alternating " ..
         "contact, compression, passing and flight. Match requested tempo, style and repetition.", brief, 900)
@@ -478,14 +538,17 @@ local function plannedLocalClip(rig, rigType, description, originalRevision, loo
         assert(type(beat) == "string" and #beat > 0 and #beat <= 650, "Invalid storyboard beat.")
     end
     assert(revision == originalRevision and widget.Enabled, "Selection changed. Result discarded.")
-    feedback.Text = "Ollama: turning the plan into keyframes (2/2)..."
-    local clip = ollamaChat("Animate the approved storyboard. Return JSON only: " ..
-        '{"frames":[{"t":0,"pose":{"Head":[0,0,0]}}]}. Supply 3-16 frames, time increasing from 0 to at most 10 seconds. ' ..
-        "Use exact part names. Values are limb-local XYZ degree rotations from rest within [-180,180]. " ..
-        "Missing joints reset to neutral at each frame. Keep supporting limbs posed between beats. " ..
-        "Use elbows, knees and ankles where available. Mirror contrasting phases; match first and final poses for a loop.",
-        brief .. "\nStoryboard: " .. http:JSONEncode(plan.beats), 3400)
-    return clip.frames
+    feedback.Text = "Ollama: drafting joint tracks (2/3)..."
+    local draft = ollamaChat(timelineInstructions, brief .. "\nStoryboard: " .. http:JSONEncode(plan.beats), 4000)
+    assert(type(draft.frames) == "table" and #draft.frames <= 64, "Ollama returned an invalid draft.")
+    assert(revision == originalRevision and widget.Enabled, "Selection changed. Result discarded.")
+    feedback.Text = "Ollama: checking timing and joint poses (3/3)..."
+    local review = ollamaChat(timelineInstructions .. " Review the draft against the original brief. Check requested " ..
+        "joint positions, exact frame numbers, simultaneous motion and continuity. Correct errors and recheck. " ..
+        "Return {approved:true,frames:[...complete reviewed timeline...]} if it meets the request, or {approved:false}.",
+        brief .. "\nDraft: " .. http:JSONEncode(draft.frames), 4000)
+    assert(review.approved == true, "AI review did not approve this animation.")
+    return timedFrames(review.frames, description)
 end
 
 local function selectedRig(items)
@@ -533,19 +596,22 @@ generate.Activated:Connect(function()
             feedback.Text = "Hosted AI: designing the motion..."
             local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
                 Headers = {["Content-Type"] = "application/json"},
-                Body = http:JSONEncode({rig = rigType, prompt = description, looped = looped})})
+                Body = http:JSONEncode({rig = rigType, prompt = description, looped = looped, timeline = true})})
             local data = http:JSONDecode(response.Body)
             assert(response.Success, data.error or "AI request failed.")
-            frames = data.frames
+            assert(data.reviewed == true, "Update the PosePilot Worker to enable reviewed timelines.")
+            frames = timedFrames(data.frames, description)
         else
+            assert(not next(requestedFrames(description)), "For frame-specific prompts, choose Ollama or a hosted AI Worker.")
             frames = localFrames(description, rigType)
         end
         assert(revision == originalRevision and widget.Enabled and rig.Parent
             and selectedRig(Selection:Get()) == rig and rig:FindFirstChildOfClass("Humanoid") == human
             and human.RigType.Name == rigType, "Selection changed. Result discarded.")
         local root, joints, seen = skeleton(rig)
-        rotations(frames, seen, root.Name, (url or useOllama) and 16 or 25)
-        if not url then
+        local sparse = useOllama or url ~= nil
+        rotations(frames, seen, root.Name, sparse and 64 or 25, sparse)
+        do
             for _, frame in ipairs(frames) do
                 for _, joint in ipairs(joints) do
                     local name = joint.Part1.Name
@@ -556,7 +622,7 @@ generate.Activated:Connect(function()
                 end
             end
         end
-        if looped then closeLoop(frames, seen) end
+        if looped then closeLoop(frames, seen, sparse) end
         local lastByte = utf8.offset(description, 41)
         local name = description:sub(1, lastByte and lastByte - 1 or -1):gsub("%s+", " ")
         saveClip(rig, root, joints, frames, name, looped)

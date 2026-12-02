@@ -13,13 +13,19 @@ endpoint.Text = "https://worker.example"
 local function response(angles)
     local frames = {}
     for i, angle in ipairs(angles) do
-        frames[i] = {t = (i-1)*0.5, pose = {Head = {0,angle,0}}}
+        frames[i] = {frame = (i-1)*15, pose = {Head = {0,angle,0}}}
     end
-    return {Success = true, Body = {frames = frames}}
+    return {Success = true, Body = {reviewed = true, frames = frames}}
+end
+local function copyJson(value)
+    if type(value) ~= "table" then return value end
+    local copy = {}
+    for key, item in pairs(value) do copy[key] = copyJson(item) end
+    return copy
 end
 local expectedLoop
 function F.http:RequestAsync(req)
-    assert(req.Body.looped == expectedLoop)
+    assert(req.Body.timeline and req.Body.looped == expectedLoop)
     return coroutine.yield()
 end
 local function start(text, looped)
@@ -28,7 +34,7 @@ local function start(text, looped)
     assert(coroutine.resume(co))
     assert(coroutine.status(co) == "suspended" and not generate.Active)
     return function(angles)
-        assert(coroutine.resume(co, response(angles)))
+        assert(coroutine.resume(co, angles.Body and copyJson(angles) or response(angles)))
         assert(coroutine.status(co) == "dead")
     end
 end
@@ -93,3 +99,59 @@ for _, kind in ipairs({"R6","R15"}) do
     assert(#saves:GetChildren()==4 and feedback.Text:find("Selection changed",1,true))
 end
 print("R6 and R15 workflow regression tests passed")
+
+local rig = F.rig("TimedGesture", "R15")
+local root = rig:FindFirstChild("HumanoidRootPart")
+local hand = F.new("MeshPart", "RightHand", rig)
+local wrist = F.new("Motor6D", "RightWrist", root)
+wrist.Part0, wrist.Part1, wrist.C0, wrist.C1 = root, hand, CFrame.identity, CFrame.identity
+F.select(rig)
+local request = "At frame 20 rotate the hand, at frame 30 tilt the head, on the 40th frame reverse the hand."
+local timeline = {Success = true, Body = {reviewed = true, frames = {
+    {frame = 0, pose = {}}, {frame = 20, pose = {RightHand = {0,20,0}}},
+    {frame = 30, pose = {Head = {0,10,0}}}, {frame = 40, pose = {RightHand = {0,-10,0}}}
+}}}
+start(request, false)(timeline)
+local saves = assert(rig:FindFirstChild("AnimSaves"), feedback.Text)
+local sequence = saves:GetChildren()[1]
+for _, sample in ipairs({{20,20}, {30,5}, {40,-10}}) do
+    local key = assert(sequence:FindFirstChild("Frame " .. sample[1]))
+    assert(key.Time == sample[1]/30)
+    local poses = key:FindFirstChild("HumanoidRootPart")
+    assert(math.abs(poses:FindFirstChild("RightHand").CFrame.angle - math.rad(sample[2])) < 1e-6)
+    if sample[1] == 40 then assert(math.abs(poses:FindFirstChild("Head").CFrame.angle - math.rad(10)) < 1e-6) end
+end
+timeline.Body.reviewed = false
+start(request, false)(timeline)
+assert(#saves:GetChildren()==1)
+timeline.Body.reviewed = true
+table.remove(timeline.Body.frames, 2)
+start(request, false)(timeline)
+assert(#saves:GetChildren()==1 and feedback.Text:find("frame 20",1,true))
+print("Reviewed multi-joint timeline and missing-frame checks passed")
+
+endpoint.Text = "ollama"
+prompt.Text = request
+local stages = {}
+local json = F.http.JSONEncode
+function F.http:JSONEncode(value)
+    if value == timeline.Body.frames then return "draft-frames" end
+    if value[1] == "reach" then return "storyboard" end
+    return json(self, value)
+end
+function F.http:RequestAsync(req)
+    assert(req.Url == "http://127.0.0.1:11434/api/chat")
+    stages[#stages+1] = req.Body.messages[2].content
+    return {Success=true,Body={message={content=tostring(#stages)}}}
+end
+table.insert(timeline.Body.frames, 2, {frame=20,pose={RightHand={0,20,0}}})
+function F.http:JSONDecode(value)
+    if value == "1" then return {beats={"reach","tilt","reverse"}} end
+    if value == "2" then return {frames=timeline.Body.frames} end
+    if value == "3" then return {approved=true,frames=timeline.Body.frames} end
+    return value
+end
+generate.Activated:fire()
+assert(#stages==3 and stages[2]:find("storyboard",1,true) and stages[3]:find("draft-frames",1,true))
+assert(#saves:GetChildren()==2, feedback.Text)
+print("Ollama storyboard, draft and review handoff passed")
