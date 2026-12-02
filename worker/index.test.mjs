@@ -40,3 +40,20 @@ test("exhausted quota with and without a free backup", async t => {
   })
   assert.equal((await call(exhausted, undefined, {OPENROUTER_API_KEY: "test"})).status, 200)
 })
+
+test("validates changes in effective joint orientation over the clip", async () => {
+  const cases = [
+    [[{Head: [0, 25, 0]}, {Head: [0, 25, 0]}], 502],
+    [[{}, {Head: [0, 0, 0]}], 502],
+    [[{Head: [0, -180, 0]}, {Head: [0, 180, 0]}], 502],
+    [[{Head: [180, 180, 180]}, {}], 502],
+    [[{Head: [0, 25, 0]}, {}], 200],
+    [[{}, {Head: [0, 10, 0]}, {}], 200],
+    [[{Head: [0, 25, 0]}, {Head: [0, 25, 0]}, {Head: [0, 26, 0]}], 200],
+    [[{}, {Head: [0, 25, 0]}, {Head: [0, 999, 0]}], 502],
+  ]
+  for (const [poses, status] of cases) {
+    const frames = poses.map((pose, t) => ({t, pose}))
+    assert.equal((await call(() => output({frames}))).status, status, JSON.stringify(poses))
+  }
+})

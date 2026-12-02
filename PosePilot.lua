@@ -71,7 +71,7 @@ local model = make("Model", worldModel, {Name = "PreviewScene"})
 label(stage, "PreviewLabel", "RIG PREVIEW", at(14, 9), wide(96, 17), mono, 12, ink)
 local badge = label(stage, "RigType", "STUDY", UDim2.new(1, -76, 0, 9), at(61, 17), mono, 12, accent)
 badge.TextXAlignment = Enum.TextXAlignment.Right
-local rigName = label(stage, "RigName", "Pose study", at(14, 201), wide(119, 22), bold, 16, ink)
+local rigName = label(stage, "RigName", "Pose study", at(14, 201), wide(177, 22), bold, 16, ink)
 local orbit = make("TextButton", stage, {Name = "Orbit", Position = UDim2.new(1, -86, 0, 198),
     Size = at(72, 26), BackgroundColor3 = panel, BorderSizePixel = 0, Text = "Rotate", Font = plain,
     TextSize = 12, TextColor3 = ink, AutoButtonColor = false})
@@ -99,6 +99,38 @@ local runService = game:GetService("RunService")
 local busy, activeRig, revision = false, nil, 0
 local proxies, followers = {}, {}
 local playback
+local stopPreview = make("TextButton", stage, {Name = "StopPreview", Text = "Stop", Visible = false,
+    Position = UDim2.new(1, -148, 0, 198), Size = at(55, 26), BackgroundColor3 = panel,
+    BorderSizePixel = 0, Font = plain, TextSize = 12, TextColor3 = ink})
+round(stopPreview, 7)
+
+local loopMode = "Auto"
+local loopButton = make("TextButton", sheet, {Name = "LoopMode", Text = "Loop: Auto",
+    Position = UDim2.new(1, -116, 0, 369), Size = at(100, 25), BackgroundColor3 = panel,
+    BorderSizePixel = 0, Font = plain, TextSize = 12, TextColor3 = ink})
+round(loopButton, 7)
+local nextLoopMode = {Auto = "On", On = "Off", Off = "Auto"}
+loopButton.Activated:Connect(function()
+    loopMode = nextLoopMode[loopMode]
+    loopButton.Text = "Loop: " .. loopMode
+end)
+
+local function wantsLoop(description, mode)
+    if mode ~= "Auto" then return mode == "On" end
+    local text = description:lower():gsub("’", ""):gsub("'", "")
+    local words, requested = {}, false
+    for word in text:gmatch("%a+") do words[#words + 1] = word end
+    for i, word in ipairs(words) do
+        if word == "loop" or word == "loops" or word == "looping" or word == "looped" or word == "cycle" then
+            local prefix = " " .. table.concat(words, " ", math.max(1, i - 4), i - 1) .. " "
+            for _, negative in ipairs({" no ", " non ", " not ", " never ", " without ", " dont ", " avoid "}) do
+                if prefix:find(negative, 1, true) then return false end
+            end
+            requested = true
+        end
+    end
+    return requested
+end
 
 local generate = make("TextButton", sheet, {Name = "Generate", Position = at(16, 505), Size = wide(32, 39),
     BackgroundColor3 = line, BorderSizePixel = 0, Text = "Generate animation", Font = bold,
@@ -142,7 +174,9 @@ prompt:GetPropertyChangedSignal("Text"):Connect(updateButton)
 
 local function stopPlayback()
     if playback then playback:Disconnect() playback = nil end
+    stopPreview.Visible = false
 end
+stopPreview.Activated:Connect(stopPlayback)
 
 -- Visit parent joints first so both Studio poses and the viewport use the real rig hierarchy.
 local function skeleton(rig)
@@ -178,9 +212,19 @@ local function skeleton(rig)
     return root, joints, seen
 end
 
+local function samePose(first, second, names)
+    for name in pairs(names) do
+        local a = first[name] or CFrame.identity
+        local b = second[name] or CFrame.identity
+        if not a:FuzzyEq(b, 0.00001) then return false end
+    end
+    return true
+end
+
 local function rotations(frames, seen, rootName, limit)
     assert(type(frames) == "table" and #frames >= 2 and #frames <= limit, "Invalid frame count.")
     local last = -1
+    local moved = false
     for _, frameData in ipairs(frames) do
         local t = frameData.t
         assert(type(t) == "number" and t > last and t <= 10 and (last >= 0 or t == 0), "Invalid timing.")
@@ -193,12 +237,27 @@ local function rotations(frames, seen, rootName, limit)
             end
             frameData.pose[name] = CFrame.Angles(math.rad(a[1]), math.rad(a[2]), math.rad(a[3]))
         end
+        if not moved and not samePose(frames[1].pose, frameData.pose, seen) then moved = true end
     end
+    assert(moved, "All keyframes have the same pose. Try a prompt with a distinct movement.")
 end
 
-local function saveClip(rig, root, joints, frames, name)
+local function closeLoop(frames, names)
+    local first, last = frames[1], frames[#frames]
+    if samePose(first.pose, last.pose, names) then return end
+    local gap = math.min(last.t / (#frames - 1), 0.25)
+    local duration = last.t + gap
+    if duration > 10 then
+        for _, frame in ipairs(frames) do frame.t = frame.t * (10 / duration) end
+        duration = 10
+    end
+    table.insert(frames, {t = duration, pose = first.pose})
+end
+
+local function saveClip(rig, root, joints, frames, name, looped)
     local sequence = Instance.new("KeyframeSequence")
     sequence.Name = name
+    sequence.Loop = looped
     for _, data in ipairs(frames) do
         local frame = make("Keyframe", sequence, {Time = data.t})
         local poses = {[root] = make("Pose", frame, {Name = root.Name})}
@@ -217,13 +276,16 @@ local function saveClip(rig, root, joints, frames, name)
     history:FinishRecording(rec, Enum.FinishRecordingOperation.Commit)
 end
 
-local function playClip(rig, root, joints, frames)
+local function playClip(rig, root, joints, frames, looped)
     stopPlayback()
     local rootCF = rig:GetPivot():ToObjectSpace(root.CFrame)
     local start = os.clock()
-    local i = 1
+    local duration = frames[#frames].t
+    stopPreview.Visible = true
     playback = runService.Heartbeat:Connect(function()
-        local t = math.min(os.clock() - start, frames[#frames].t)
+        local elapsed = os.clock() - start
+        local t = looped and (elapsed % duration) or math.min(elapsed, duration)
+        local i = 1
         while i < #frames - 1 and t > frames[i+1].t do i = i + 1 end
         local a, b = frames[i], frames[i+1]
         local alpha = (t - a.t) / (b.t - a.t)
@@ -240,7 +302,7 @@ local function playClip(rig, root, joints, frames)
             local ownerPose = world[follower.owner]
             if ownerPose then follower.part.CFrame = ownerPose * follower.offset end
         end
-        if t >= frames[#frames].t then stopPlayback() end
+        if not looped and elapsed >= duration then stopPlayback() end
     end)
 end
 
@@ -401,11 +463,12 @@ local function ollamaChat(systemMessage, request, tokenBudget)
     return http:JSONDecode(data.message.content)
 end
 
-local function plannedLocalClip(rig, rigType, description, originalRevision)
+local function plannedLocalClip(rig, rigType, description, originalRevision, looped)
     local _, joints = skeleton(rig)
     local names = {}
     for _, joint in ipairs(joints) do table.insert(names, joint.Part1.Name) end
     local brief = rigType .. " rig. Available parts: " .. table.concat(names, ", ") .. ". Motion: " .. description
+    brief = brief .. (looped and " Make a seamless loop." or " Output a one-shot clip.")
     feedback.Text = "Ollama: planning timing and poses (1/2)..."
     local plan = ollamaChat("Storyboard a short Roblox animation. Return JSON with a beats array of 3-10 concise strings. " ..
         "Each beat specifies time, weight shift, leading joints and follow-through. For a run, use alternating " ..
@@ -450,6 +513,7 @@ generate.Activated:Connect(function()
     end
     local description = prompt.Text:match("^%s*(.-)%s*$")
     if #description > 800 then feedback.Text = "Shorten the prompt to 800 bytes." return end
+    local looped = wantsLoop(description, loopMode)
     local rig, originalRevision = activeRig, revision
     local items = Selection:Get()
     local human = rig:FindFirstChildOfClass("Humanoid")
@@ -464,19 +528,21 @@ generate.Activated:Connect(function()
     local ok, err = pcall(function()
         local frames
         if useOllama then
-            frames = plannedLocalClip(rig, rigType, description, originalRevision)
+            frames = plannedLocalClip(rig, rigType, description, originalRevision, looped)
         elseif url then
             feedback.Text = "Hosted AI: designing the motion..."
             local response = http:RequestAsync({Url = url .. "/generate", Method = "POST",
                 Headers = {["Content-Type"] = "application/json"},
-                Body = http:JSONEncode({rig = rigType, prompt = description})})
+                Body = http:JSONEncode({rig = rigType, prompt = description, looped = looped})})
             local data = http:JSONDecode(response.Body)
             assert(response.Success, data.error or "AI request failed.")
             frames = data.frames
         else
             frames = localFrames(description, rigType)
         end
-        assert(revision == originalRevision and rig.Parent and widget.Enabled, "Selection changed. Result discarded.")
+        assert(revision == originalRevision and widget.Enabled and rig.Parent
+            and selectedRig(Selection:Get()) == rig and rig:FindFirstChildOfClass("Humanoid") == human
+            and human.RigType.Name == rigType, "Selection changed. Result discarded.")
         local root, joints, seen = skeleton(rig)
         rotations(frames, seen, root.Name, (url or useOllama) and 16 or 25)
         if not url then
@@ -490,11 +556,12 @@ generate.Activated:Connect(function()
                 end
             end
         end
+        if looped then closeLoop(frames, seen) end
         local lastByte = utf8.offset(description, 41)
         local name = description:sub(1, lastByte and lastByte - 1 or -1):gsub("%s+", " ")
-        saveClip(rig, root, joints, frames, name)
+        saveClip(rig, root, joints, frames, name, looped)
         feedback.Text = "Saved to " .. rig.Name .. " / AnimSaves."
-        playClip(rig, root, joints, frames)
+        playClip(rig, root, joints, frames, looped)
     end)
     busy = false
     if not ok then feedback.Text = tostring(err):gsub("^.-:%d+: ", "") end
@@ -630,6 +697,7 @@ local function drawRig(rig)
 end
 
 local rigTypeConnection
+local activeHuman, activeType
 local childAddedConnection, childRemovedConnection
 local appearanceConnections = {}
 local appearanceVersion = 0
@@ -645,7 +713,7 @@ local function stopWatchingRig()
     end
 end
 
-refresh = function()
+refresh = function(skeletonChanged)
     stopWatchingRig()
     local items = Selection:Get()
     local rig = selectedRig(items)
@@ -657,21 +725,21 @@ refresh = function()
         childRemovedConnection = rig.ChildRemoved:Connect(humanoidChanged)
     end
     local human = rig and rig.Parent and rig:IsA("Model") and rig:FindFirstChildOfClass("Humanoid")
-    revision = revision + 1
-    stopPlayback()
+    local nextRig = human and rig or nil
+    local nextHuman = human or nil
+    local nextType = nextHuman and nextHuman.RigType.Name
+    if skeletonChanged or activeRig ~= nextRig or activeHuman ~= nextHuman or activeType ~= nextType then
+        revision = revision + 1
+        stopPlayback()
+    end
     proxies, followers = {}, {}
-    activeRig = human and rig or nil
+    activeRig, activeHuman, activeType = nextRig, nextHuman, nextType
     updateButton()
     rigName.Text = human and rig.Name or "Pose study"
     if human then
-        local function showType()
-            revision = revision + 1
-            local rigType = human.RigType.Name
-            badge.Text = rigType
-            status.Text = "Detected " .. rigType .. " rig"
-        end
-        showType()
-        rigTypeConnection = human:GetPropertyChangedSignal("RigType"):Connect(showType)
+        badge.Text = activeType
+        status.Text = "Detected " .. activeType .. " rig"
+        rigTypeConnection = human:GetPropertyChangedSignal("RigType"):Connect(refresh)
     else
         badge.Text = "STUDY"
         status.Text = #items > 1 and "Select a single rig to animate" or "Select an R6 or R15 rig to animate"
@@ -682,16 +750,21 @@ refresh = function()
         drawRig(rig)
         local version = appearanceVersion
         local scheduled = false
-        local function queueAppearance()
+        local topologyChanged = false
+        local function queueAppearance(changed)
+            topologyChanged = topologyChanged or changed
             if scheduled then return end
             scheduled = true
             task.defer(function()
-                if appearanceVersion == version and widget.Enabled then refresh() end
+                if appearanceVersion == version and widget.Enabled then refresh(topologyChanged) end
             end)
         end
         local function treeChanged(item)
-            if isAppearance(item) or item:IsA("JointInstance") or item:IsA("WeldConstraint") then
-                queueAppearance()
+            if item:IsA("Motor6D") or item:IsA("AnimationConstraint") then
+                local bodyJoint = item:FindFirstAncestorWhichIsA("Accoutrement") == nil
+                queueAppearance(bodyJoint)
+            elseif isAppearance(item) or item:IsA("JointInstance") or item:IsA("WeldConstraint") then
+                queueAppearance(item:IsA("BasePart") and item.Parent == rig)
             end
         end
         table.insert(appearanceConnections, rig.DescendantAdded:Connect(treeChanged))

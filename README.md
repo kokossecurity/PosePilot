@@ -1,12 +1,14 @@
 # PosePilot
 
-Generate short, editable Roblox animations from a motion prompt. Select one standard R6 or R15 model with Motor6D or AnimationConstraint joints. PosePilot detects the rig type, builds a KeyframeSequence under the rig's AnimSaves container, and plays the generated movement once in its docked preview. Studio Undo removes the generated sequence.
+Generate short, editable Roblox animations from a motion prompt. Select one standard R6 or R15 model with Motor6D or AnimationConstraint joints. PosePilot detects the rig type, builds a KeyframeSequence under the rig's AnimSaves container, and plays the generated movement in its docked preview. Studio Undo removes the generated sequence.
 
 ## Install and try it
 
 1. Download `PosePilot.rbxmx` from this branch into Studio's local plugins folder (Plugins tab) and restart Studio.
 2. Open **PosePilot**, select one R6 or R15 rig model, and type **slowly wave your left arm twice**.
 3. Click **Generate preset**. The plugin previews the movement and saves an editable KeyframeSequence under the rig’s **AnimSaves**.
+
+**Loop: Auto** recognizes prompts such as “looping run” or “walk cycle.” Click it to force **On** or **Off**. Looping clips repeat in the preview and save with looping enabled. Use **Stop** to end a preview. Appearance edits on the same rig keep the current generation and playback active.
 
 With an empty Worker URL, generation runs inside Studio using procedural keyframes. Supported motions are wave, punch, kick, nod, bow, walk and run, one per prompt. Add left/right for one-sided gestures, fast/slow for speed, or twice/thrice for repeats. For more open-ended prompts, enter a deployed AI Worker origin in the optional field.
 
@@ -22,6 +24,10 @@ One Worker serves all plugin installations that use its URL. Only the motion pro
 2. Copy the HTTPS Worker origin printed by Wrangler. The Worker uses Qwen3.8-27B. On the Free plan it stops at the account's free quota.
 3. Optional: from the same directory run `npx wrangler@4 secret put OPENROUTER_API_KEY` to enable the free-model router when Cloudflare reports a quota limit. Keep the key in the Worker. Without that secret, exhaustion returns a limit message.
 4. Keep a test deployment URL within your beta group. Anyone with the URL can use its shared quota. There is no per-user allowance in this version.
+
+## Check the plugin workflow
+
+From the repository root, `lua5.4 tests/studio_workflow.lua` exercises motion validation, appearance edits during generation and playback, loop export and playback, and stale-result handling with simulated Studio events. Verify visual playback separately in Roblox Studio.
 
 ## Check the Worker
 

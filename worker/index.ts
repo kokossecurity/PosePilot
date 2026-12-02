@@ -14,18 +14,40 @@ function reply(status: number, data: unknown) {
   return Response.json(data, {status, headers: {"Cache-Control": "no-store"}})
 }
 
+// CFrame.Angles composes X, Y, Z rotations. Opposite unit quaternions
+// describe the same pose, including at the -180/180-degree boundary.
+function rotation([x, y, z]: number[]) {
+  const half = Math.PI / 360
+  const [sx, sy, sz] = [x, y, z].map(n => Math.sin(n * half))
+  const [cx, cy, cz] = [x, y, z].map(n => Math.cos(n * half))
+  return [sx * cy * cz + cx * sy * sz, cx * sy * cz - sx * cy * sz,
+    cx * cy * sz + sx * sy * cz, cx * cy * cz - sx * sy * sz]
+}
+
 export function validClip(value: any, names: string[]) {
   if (!Array.isArray(value?.frames) || value.frames.length < 2 || value.frames.length > 16) return false
   let previous = -1
+  const rest = [0, 0, 0, 1]
+  let first: Map<string, number[]> | undefined
   let moved = false
   for (const frame of value.frames) {
     if (!Number.isFinite(frame?.t) || frame.t <= previous || frame.t > 10 || (previous < 0 && frame.t !== 0)) return false
     previous = frame.t
     if (!frame.pose || typeof frame.pose !== "object" || Array.isArray(frame.pose)) return false
+    const current = new Map<string, number[]>()
     for (const [part, angles] of Object.entries(frame.pose)) {
       if (!names.includes(part) || !Array.isArray(angles) || angles.length !== 3 ||
           !angles.every(n => Number.isFinite(n) && Math.abs(n) <= 180)) return false
-      if (angles.some(n => n !== 0)) moved = true
+      current.set(part, rotation(angles))
+    }
+    if (!first) first = current
+    else if (!moved) {
+      for (const name of names) {
+        const a = first.get(name) ?? rest
+        const b = current.get(name) ?? rest
+        const dot = a.reduce((sum, component, i) => sum + component * b[i], 0)
+        if (1 - Math.abs(dot) > 1e-10) { moved = true; break }
+      }
     }
   }
   return moved
@@ -53,6 +75,9 @@ export default {
         "Use anticipation and follow-through. For runs alternate contact, compression, passing and flight. Use knees, ankles and elbows if available, keep supporting joints posed, and close requested loops. Allowed body part names: " + parts.join(", ")},
       {role: "user", content: body.prompt.trim()}
     ]
+    if (typeof body.looped === "boolean") {
+      messages[0].content += body.looped ? " Match first and final poses for a seamless loop." : " Generate a one-shot clip."
+    }
     const input = {messages, max_tokens: 4200, response_format: {type: "json_object"}}
     let content
     try {
